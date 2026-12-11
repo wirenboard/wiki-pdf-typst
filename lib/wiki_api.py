@@ -12,6 +12,26 @@ DEFAULT_API_URL = "https://wiki.wirenboard.com/wiki/api.php"
 # "nochange", and is unreachable here because ignorewarnings is always set.
 NO_CHANGE_CODE = "fileexists-no-change"
 
+# The upload comment is a contract between three places: wiki_publish.py writes it,
+# get_file_state() reads the source revision back out of it, and wiki_trim_history.py
+# treats it as proof that a stored version is ours and may be deleted. Reword it in
+# one of those places alone and the trimmer silently decides nothing on the wiki
+# belongs to this generator -- a cleanup that cleans nothing and still reports
+# success. So the text lives here once and the three of them build it from this.
+BOT_UPLOAD_MARKER = "Auto-generated from revision"
+BOT_REPO_URL = "https://github.com/wirenboard/wiki-pdf-typst"
+# Deliberately stricter than the marker alone: a free-text upload summary is
+# something any wiki user can write, and this one decides what may be deleted.
+BOT_UPLOAD_COMMENT_RE = re.compile(
+    rf"^{re.escape(BOT_UPLOAD_MARKER)} (\d+)\. {re.escape(BOT_REPO_URL)}$")
+# MediaWiki stores a superseded version under <14-digit timestamp>!<name>.
+ARCHIVE_NAME_RE = re.compile(r"^\d{14}!.+")
+
+
+def bot_upload_comment(revid: str | int) -> str:
+    """The comment this generator puts on every file it uploads."""
+    return f"{BOT_UPLOAD_MARKER} {revid}. {BOT_REPO_URL}"
+
 
 def upload_is_no_change(result: dict) -> bool:
     """True when the wiki kept the stored file because the upload matched it byte for byte."""
@@ -24,6 +44,7 @@ class WikiBot:
     def __init__(self, api_url: str = DEFAULT_API_URL):
         self.api_url = api_url
         self.session = make_session()
+        self._csrf_token: str | None = None
 
     def login(self, username: str, password: str):
         """Two-step MediaWiki bot login."""
@@ -44,15 +65,24 @@ class WikiBot:
         result = resp.json()["login"]["result"]
         if result != "Success":
             raise RuntimeError(f"Login failed: {result}")
+        self._csrf_token = None  # tokens are per-session; this is a new one
 
-    def get_csrf_token(self) -> str:
-        """Get a CSRF token for write operations."""
-        resp = self.session.get(self.api_url, params={
-            "action": "query", "meta": "tokens",
-            "type": "csrf", "format": "json",
-        }, timeout=15)
-        resp.raise_for_status()
-        return resp.json()["query"]["tokens"]["csrftoken"]
+    def get_csrf_token(self, refresh: bool = False) -> str:
+        """A CSRF token for write operations, fetched once and kept.
+
+        The token is constant for the login session. Asking for a fresh one before
+        every write doubled the request count of the history trim, which deletes
+        versions one at a time and can have thousands to get through, against a wiki
+        that has already throttled this bot for asking too often.
+        """
+        if self._csrf_token is None or refresh:
+            resp = self.session.get(self.api_url, params={
+                "action": "query", "meta": "tokens",
+                "type": "csrf", "format": "json",
+            }, timeout=15)
+            resp.raise_for_status()
+            self._csrf_token = resp.json()["query"]["tokens"]["csrftoken"]
+        return self._csrf_token
 
     def get_content_language(self) -> str:
         """The wiki's own content language code, e.g. "ru"."""
@@ -188,9 +218,113 @@ class WikiBot:
         """
         results = {f: {"revid": None, "sha1": None} for f in filenames}
         for name, info in self._imageinfo(filenames, "comment|sha1"):
-            m = re.search(r"Auto-generated from revision (\d+)", info.get("comment", ""))
+            m = re.search(rf"{re.escape(BOT_UPLOAD_MARKER)} (\d+)", info.get("comment", ""))
             results[name] = {"revid": m.group(1) if m else None, "sha1": info.get("sha1")}
         return results
+
+    def get_user_rights(self) -> set[str]:
+        """The rights the logged-in account actually holds on this wiki."""
+        resp = self.session.get(self.api_url, params={
+            "action": "query", "meta": "userinfo",
+            "uiprop": "rights", "format": "json",
+        }, timeout=15)
+        resp.raise_for_status()
+        return set(resp.json()["query"]["userinfo"].get("rights", []))
+
+    def list_all_files(self, extension: str | None = None) -> list[dict]:
+        """The name of every file on the wiki, in the API's own order, by name.
+
+        With `extension`, only the files whose name ends with it. Nothing but the
+        name is asked for: the only caller wants a list of titles to look up, and
+        this walks the entire wiki, not just the matching files.
+        """
+        files = []
+        params = {
+            "action": "query", "list": "allimages", "ailimit": "500",
+            "format": "json",
+        }
+        while True:
+            resp = self.session.get(self.api_url, params=params, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            files.extend(data["query"]["allimages"])
+            if "continue" not in data:
+                break
+            params["aicontinue"] = data["continue"]["aicontinue"]
+        if extension:
+            files = [f for f in files if f["name"].lower().endswith(extension.lower())]
+        return files
+
+    def get_file_versions(self, filename: str) -> list[dict]:
+        """Every stored version of one file, newest first.
+
+        The current version is the only one without an archivename; the others carry
+        the name their bytes live under in the archive, which is what action=delete
+        needs to single one of them out. iilimit caps at 500 even for a bot, and a
+        runaway upload loop can leave more than that, so the continuation is followed.
+        """
+        versions = []
+        params = {
+            "action": "query", "titles": f"File:{filename}",
+            "prop": "imageinfo", "iilimit": "max", "format": "json",
+            # user and comment together say whether a version is this generator's
+            # and may be deleted; archivename is how one is named to the wiki.
+            "iiprop": "timestamp|user|size|comment|archivename",
+        }
+        seen = set()
+        while True:
+            resp = self.session.get(self.api_url, params=params, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            page = next(iter(data["query"]["pages"].values()))
+            for version in page.get("imageinfo", []):
+                # The continuation is by timestamp, not by an opaque cursor, and
+                # the boundary version comes back a second time.
+                key = version.get("archivename") or version["timestamp"]
+                if key not in seen:
+                    seen.add(key)
+                    versions.append(version)
+            if "continue" not in data:
+                break
+            # Whatever the module names its continuation parameter -- iistart here,
+            # not the iicontinue the other list modules use.
+            params.update(data["continue"])
+        return sorted(versions, key=lambda v: v["timestamp"], reverse=True)
+
+    def delete_old_file_version(self, filename: str, archivename: str,
+                                reason: str = "") -> dict:
+        """Delete one superseded version of a file, leaving the file itself in place.
+
+        This is the oldimage form of action=delete: the page and its current version
+        are untouched. The bytes are not freed by this call -- the version moves to
+        the filearchive, where it stays until a wiki administrator runs
+        deleteArchivedFiles.php. Without that second step nothing is reclaimed.
+        """
+        # MediaWiki's action=delete tests oldimage for truthiness, and an empty one
+        # does not fail: it falls through to deleting the file page with every
+        # version on it, current included, and answers exactly like a success. The
+        # only caller cannot produce one, but this is a library method pointed at a
+        # production wiki, so it refuses rather than trusts.
+        if not archivename or not ARCHIVE_NAME_RE.match(archivename):
+            raise ValueError(
+                f"refusing to delete a version of File:{filename}: "
+                f"{archivename!r} is not an archived version's name, and the wiki "
+                f"would read that as 'delete the whole file'")
+        for attempt in (1, 2):
+            resp = self.session.post(self.api_url, data={
+                "action": "delete", "title": f"File:{filename}",
+                "oldimage": archivename, "format": "json",
+                "reason": reason or "Superseded auto-generated version",
+                "token": self.get_csrf_token(refresh=attempt == 2),
+            }, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("error", {}).get("code") == "badtoken" and attempt == 1:
+                continue  # the kept token went stale; fetch a new one and retry once
+            if "error" in data:
+                raise RuntimeError(
+                    f"Delete failed: {data['error'].get('info', data['error'])}")
+            return data
 
     def edit_page(self, title: str, text: str, summary: str = "",
                   createonly: bool = False) -> dict:

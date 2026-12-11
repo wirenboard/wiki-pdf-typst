@@ -13,11 +13,15 @@ from requests.adapters import HTTPAdapter
 import urllib3
 from urllib3.util.retry import Retry
 
-# Suppress SSL warnings for environments with self-signed or missing CA certs
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-# Set to False to skip SSL verification (e.g. missing CA certs in container)
-VERIFY_SSL = False
+# Certificates are checked. They were not, for environments with self-signed or
+# missing CA certs, which also meant nobody on the path between a runner and the
+# wiki had to be who they claimed: the bot's password goes over this session, and
+# so now does deleting file versions, with every safety decision the trimmer makes
+# read back over the same connection. wiki.wirenboard.com presents a valid
+# certificate; set WIKI_VERIFY_SSL=0 for a staging wiki that does not.
+VERIFY_SSL = os.environ.get("WIKI_VERIFY_SSL", "1") != "0"
+if not VERIFY_SSL:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Say who is calling. A shared wiki has to be able to tell this generator apart
 # from a scraper when it decides whom to throttle, and whoever reads the access

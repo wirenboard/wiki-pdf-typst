@@ -8,7 +8,7 @@ import sys
 import time
 
 from lib import fetcher
-from lib.wiki_api import WikiBot, upload_is_no_change
+from lib.wiki_api import WikiBot, bot_upload_comment, upload_is_no_change
 from wiki2pdf import generate_pdf, BASE_URL
 
 BOT_USER = os.environ.get("WIKI_BOT_USER", "")
@@ -176,9 +176,8 @@ def main():
                     unchanged.append(page)
                     continue
                 print(f"  Uploading as {upload_name}...", file=sys.stderr)
-                comment = (f"Auto-generated from revision {revid}. "
-                           f"https://github.com/wirenboard/wiki-pdf-typst")
-                result = bot.upload_file(upload_name, pdf_path, comment=comment)
+                result = bot.upload_file(upload_name, pdf_path,
+                                         comment=bot_upload_comment(revid))
                 if upload_is_no_change(result):
                     # Raced with another run, or the hash lookup found nothing.
                     print("  Wiki already holds this exact file", file=sys.stderr)
