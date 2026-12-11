@@ -14,6 +14,10 @@ on:
       # Queue selection and upload logic cannot change a single byte of any
       # PDF, so a change here must not force a full regeneration.
       - 'wiki_publish.py'
+      - 'wiki_trim_history.py'
+      - 'tests/**'
+      - 'conftest.py'
+      - 'requirements-dev.txt'
       - 'lib/wiki_api.py'
   workflow_dispatch:  # Manual trigger
 
@@ -23,10 +27,11 @@ on:
 # hashes before any of them uploaded, so the older-code runs overwrote what the
 # newest one had already published.
 #
-# cancel-in-progress stays false on purpose: a force run takes ~15 minutes and
-# the schedule ticks every 10, so cancelling would mean a full regeneration
-# never finishes. Queued instead — GitHub keeps only the newest pending run, so
-# a burst of merges collapses to the latest code.
+# cancel-in-progress stays false on purpose: a force run takes half an hour --
+# 28 minutes on 2026-11-23 -- and the schedule ticks every 10 minutes, so
+# cancelling would mean a full regeneration never finishes. Queued instead:
+# GitHub keeps only the newest pending run, so a burst of merges collapses to
+# the latest code.
 concurrency:
   group: update-pdfs
   cancel-in-progress: false
@@ -34,7 +39,9 @@ concurrency:
 jobs:
   update-pdfs:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The night's full rebuild took 28 minutes on 2026-11-23, which left no
+    # room at all, and the history trim now runs after it.
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +52,13 @@ jobs:
           cache: pip
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run tests
+        # What the tests cover is the rule for deleting file versions off the
+        # wiki, and this workflow is what runs that deletion. Gating the run on
+        # them is the point of having them.
+        run: python3 -m pytest tests/ -q
 
       - name: Install Typst
         run: |
@@ -80,6 +93,44 @@ jobs:
           elif [ "${{ github.event_name }}" = "schedule" ] \
                && { [ "$hour" -ge 22 ] || [ "$hour" -lt 4 ]; }; then
             echo "Night window (${hour}:00 UTC) — regenerating all PDFs"
+            echo "night=1" >> "$GITHUB_ENV"   # the trim step reads this
             set -- --force
           fi
           python3 wiki_publish.py "$@"
+
+      - name: Trim the superseded versions of generated PDFs
+        # The night, after the rebuild that produced most of the new versions.
+        # Running it on every tick would mean a login and a sweep every ten
+        # minutes to find nothing; nothing is freed before the administrator's
+        # maintenance job anyway, so trimming within the day buys nobody
+        # anything. '!cancelled()' rather than 'always()' on purpose: always()
+        # also fires on a cancelled run, and cancelling a run has to mean the
+        # wiki is left alone.
+        if: ${{ !cancelled() && env.night == '1' }}
+        # Housekeeping, not the point of the job. If the bot has not been granted
+        # the delete right, or a deletion is refused, the PDFs were still
+        # published correctly and the run must not be reported as a failure --
+        # the reason is in this step's log.
+        continue-on-error: true
+        # A bound of its own, because continue-on-error does not cover the job
+        # timeout: that one kills the whole run, which is the very thing the
+        # line above is here to prevent.
+        timeout-minutes: 10
+        env:
+          WIKI_BOT_USER: ${{ secrets.WIKI_BOT_USER }}
+          WIKI_BOT_PASS: ${{ secrets.WIKI_BOT_PASS }}
+        run: |
+          # MediaWiki keeps every superseded upload forever. At the rate this bot
+          # replaces PDFs, that came to 24 GiB of dead versions against 1.9 GiB
+          # of live ones by December 2026, growing by some 3 GiB a month.
+          #
+          # The sweep walks every PDF on the wiki rather than only the ones this
+          # run touched: a file whose page stopped being regenerated, or was
+          # renamed, still has its history here, and nothing else would ever
+          # reach it. That costs about six minutes of queries.
+          #
+          # Three versions are kept, not one: a night that renders a page wrong
+          # should still be recoverable from the file's own history page. The cap
+          # keeps the first runs, which meet the whole backlog, inside the step's
+          # ten minutes -- what is left over goes in the following night.
+          python3 wiki_trim_history.py --keep 3 --max-deletions 400 --apply
