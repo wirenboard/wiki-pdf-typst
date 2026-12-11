@@ -1,0 +1,73 @@
+name: Trim PDF History
+
+# Manual counterpart to the nightly sweep in update-pdfs.yml, for trying the trim
+# out on one file before letting it loose on the wiki, and for draining the
+# backlog without the ten-minute cap the nightly step runs under.
+#
+# The bot's password lives only in this repository's secrets, so a run from a
+# laptop is not possible: this workflow is how a person runs the script by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Delete for real. Leave off to only print the plan.'
+        type: boolean
+        default: false
+      files:
+        description: 'Upload names to trim, space-separated. Empty = every PDF on the wiki.'
+        type: string
+        default: ''
+      keep:
+        description: 'Versions to keep per file, current one included.'
+        type: string
+        default: '3'
+      max_deletions:
+        description: 'Stop after this many deletions. Empty = no limit.'
+        type: string
+        default: '20'
+
+# Shares the group with the nightly run: deleting versions of a file while the
+# other job is uploading a new one to it is not worth finding out about.
+concurrency:
+  group: update-pdfs
+  cancel-in-progress: false
+
+jobs:
+  trim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run tests
+        run: python3 -m pytest tests/ -q
+
+      - name: Trim
+        env:
+          WIKI_BOT_USER: ${{ secrets.WIKI_BOT_USER }}
+          WIKI_BOT_PASS: ${{ secrets.WIKI_BOT_PASS }}
+        run: |
+          set -- --keep "${{ inputs.keep }}"
+          if [ -n "${{ inputs.max_deletions }}" ]; then
+            set -- "$@" --max-deletions "${{ inputs.max_deletions }}"
+          fi
+          if [ -n "${{ inputs.files }}" ]; then
+            printf '%s\n' ${{ inputs.files }} > names.txt
+            echo "Files to trim:"; cat names.txt
+            set -- "$@" --files-from names.txt
+          fi
+          if [ "${{ inputs.apply }}" = "true" ]; then
+            set -- "$@" --apply
+          else
+            echo "Dry run: pass apply=true to delete."
+          fi
+          python3 wiki_trim_history.py "$@"

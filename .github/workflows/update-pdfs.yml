@@ -18,6 +18,7 @@ on:
       - 'tests/**'
       - 'conftest.py'
       - 'requirements-dev.txt'
+      - '.github/workflows/trim-history.yml'
       - 'lib/wiki_api.py'
   workflow_dispatch:  # Manual trigger
 
@@ -106,7 +107,13 @@ jobs:
         # anything. '!cancelled()' rather than 'always()' on purpose: always()
         # also fires on a cancelled run, and cancelling a run has to mean the
         # wiki is left alone.
-        if: ${{ !cancelled() && env.night == '1' }}
+        #
+        # Off until the repository variable TRIM_HISTORY is set to 'on'
+        # (Settings -> Secrets and variables -> Actions -> Variables). Deleting
+        # from the wiki should start when a person has looked at a trial run of
+        # the Trim PDF History workflow and at what it did to one file's history
+        # page -- not at the moment this lands on master.
+        if: ${{ !cancelled() && env.night == '1' && vars.TRIM_HISTORY == 'on' }}
         # Housekeeping, not the point of the job. If the bot has not been granted
         # the delete right, or a deletion is refused, the PDFs were still
         # published correctly and the run must not be reported as a failure --
