@@ -128,3 +128,12 @@ def test_a_file_we_never_uploaded_is_left_alone():
     versions = [version(f"2026-12-0{d}", comment="scanned datasheet",
                         user="SomeoneElse") for d in (5, 4, 3, 2, 1)]
     assert plan_for_file(versions, 3, BOT) == []
+
+
+def test_one_account_can_clean_up_after_another():
+    # --uploader: the deleting account and the uploading account need not be the
+    # same. Deleting takes the delete right, not authorship.
+    versions = [version(f"2026-12-0{d}", user="EvgenyBoger") for d in (5, 4, 3, 2, 1)]
+    assert len(plan_for_file(versions, 3, "EvgenyBoger")) == 2
+    # ...and naming the wrong account deletes nothing rather than the wrong thing.
+    assert plan_for_file(versions, 3, "DenisNikolaev") == []

@@ -16,7 +16,8 @@ conditions must all hold before a version is touched:
 
   * the file's name is one this generator can produce at all -- sanitize_filename()
     in wiki_publish.py always ends it with _manual.pdf;
-  * the version was uploaded by the account this script is logged in as; and
+  * the version was uploaded by the generator's own account, which is the one
+    this script logs in as unless --uploader names a different one; and
   * its upload comment is this generator's, matched whole -- marker, revision
     number and repository URL -- not by a substring anyone could type.
 
@@ -31,6 +32,7 @@ Without that second step this script only changes the wiki's bookkeeping.
 """
 
 import argparse
+import getpass
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -101,24 +103,43 @@ def main():
     parser.add_argument("--max-deletions", type=int, metavar="N",
                         help="Stop after N deletions and report the rest as still "
                              "pending. Keeps a run inside a CI job's time budget")
+    parser.add_argument("--uploader", metavar="NAME",
+                        help="Whose uploads count as the generator's. Defaults to "
+                             "the account logged in, which is right while one "
+                             "account does both. Name the generator's account to "
+                             "clean up after it from another one: deleting takes "
+                             "the delete right, not authorship")
     args = parser.parse_args()
 
     if args.keep < 1:
         sys.exit("--keep must be at least 1: the current version cannot be deleted.")
-    if not BOT_USER or not BOT_PASS:
-        sys.exit("Error: set WIKI_BOT_USER and WIKI_BOT_PASS environment variables")
+    if not BOT_USER:
+        sys.exit("Error: set WIKI_BOT_USER to a bot password's name, User@BotName")
+    password = BOT_PASS
+    if not password:
+        # Run by hand, the password is typed rather than exported, where it would
+        # outlive the command in the shell's history.
+        if not sys.stdin.isatty():
+            sys.exit("Error: set WIKI_BOT_PASS, or run this where a password can "
+                     "be typed in")
+        password = getpass.getpass(f"Bot password for {BOT_USER}: ")
 
     bot = WikiBot()
     print("Logging in...", file=sys.stderr)
-    bot.login(BOT_USER, BOT_PASS)
-    uploader = uploader_name(BOT_USER)
+    bot.login(BOT_USER, password)
+    account = uploader_name(BOT_USER)
+    uploader = args.uploader or account
+    if uploader != account:
+        print(f"Signed in as {account}, trimming what {uploader} uploaded.",
+              file=sys.stderr)
 
     # Checked up front rather than discovered on the first of several thousand POSTs:
     # without the delete right every one of them fails the same way.
     if args.apply and "delete" not in bot.get_user_rights():
-        sys.exit(f"Error: {uploader} has no 'delete' right on this wiki, so old "
-                 f"versions cannot be removed. Ask a wiki administrator to grant it "
-                 f"-- a group holding that one right is enough -- then run again.")
+        sys.exit(f"Error: {account} has no 'delete' right here, so no version can "
+                 f"be removed. A bot password only carries the rights whose grants "
+                 f"are ticked for it, so check that first, at Special:BotPasswords "
+                 f"on the account the password belongs to.")
 
     if args.files_from:
         with open(args.files_from) as f:
